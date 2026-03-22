@@ -5,6 +5,27 @@ import warnings
 
 # Configuration parameters for YOLO Server API
 
+# GPU 显存自适应配置
+# CUDA 显存阈值 (MB)，超过则切换到 CPU 推理
+CUDA_MEMORY_LIMIT_MB: int = int(os.getenv('CUDA_MEMORY_LIMIT_MB', '8000'))
+
+# CUDA 显存使用率阈值 (0.0-1.0)，超过则切换到 CPU 推理
+CUDA_MEMORY_LIMIT_RATIO: float = float(os.getenv('CUDA_MEMORY_LIMIT_RATIO', '0.8'))
+
+# 是否启用 GPU 显存自适应降级
+ENABLE_GPU_MEMORY_ADAPTIVE: bool = (
+    os.getenv('ENABLE_GPU_MEMORY_ADAPTIVE', 'true').lower() == 'true'
+)
+
+# GPU 设备 ID
+GPU_DEVICE_ID: int = int(os.getenv('GPU_DEVICE_ID', '0'))
+
+# 最大 batch 大小（用于显存自适应降级）
+MAX_BATCH_SIZE: int = int(os.getenv('MAX_BATCH_SIZE', '8'))
+
+# 最大并发数（用于显存自适应降级）
+MAX_CONCURRENCY: int = int(os.getenv('MAX_CONCURRENCY', '4'))
+
 # Whether to use TensorRT for inference
 USE_TENSORRT: bool = os.getenv('USE_TENSORRT', 'false').lower() == 'true'
 
