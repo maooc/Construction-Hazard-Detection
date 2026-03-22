@@ -73,11 +73,15 @@ class TestDetection(unittest.IsolatedAsyncioTestCase):
 
         result = await get_prediction_result(img, model)
 
-        model.predict.assert_called_once_with(source=img, verbose=False)
+        model.predict.assert_called_once()
+        call_kwargs = model.predict.call_args.kwargs
+        self.assertEqual(call_kwargs['source'], img)
+        self.assertEqual(call_kwargs['verbose'], False)
+        self.assertIn('device', call_kwargs)
         self.assertIsNotNone(result)
 
     @patch('examples.YOLO_server_api.backend.detection.USE_SAHI', True)
-    @patch('examples.YOLO_server_api.backend.detection.get_sliced_prediction')
+    @patch('sahi.predict.get_sliced_prediction')
     async def test_get_prediction_result_sahi(
         self,
         mock_get_sliced_prediction: MagicMock,

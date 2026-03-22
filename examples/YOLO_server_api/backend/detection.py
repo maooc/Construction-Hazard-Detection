@@ -2,15 +2,65 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import time
 from typing import Any
 from typing import Callable
 
 import cv2
 import numpy as np
-from sahi.predict import get_sliced_prediction
 
 from examples.YOLO_server_api.backend.config import USE_SAHI
+from examples.YOLO_server_api.backend.config import USE_TENSORRT
+from src.gpu_memory_manager import GPUMemoryManager
+from src.gpu_memory_manager import InferenceDevice
+
+logger = logging.getLogger(__name__)
+
+_gpu_memory_manager: GPUMemoryManager | None = None
+_adaptive_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_gpu_memory_manager() -> GPUMemoryManager:
+    global _gpu_memory_manager
+    if _gpu_memory_manager is None:
+        _gpu_memory_manager = GPUMemoryManager()
+    return _gpu_memory_manager
+
+
+def _get_adaptive_semaphore() -> asyncio.Semaphore:
+    """Get or create an adaptive semaphore based on GPU memory status."""
+    global _adaptive_semaphore
+    mem_manager = _get_gpu_memory_manager()
+
+    if _adaptive_semaphore is None:
+        initial_concurrency = mem_manager.max_concurrency
+        _adaptive_semaphore = asyncio.Semaphore(initial_concurrency)
+        logger.info(
+            f"Initialized adaptive semaphore with concurrency: {initial_concurrency}"
+        )
+
+    return _adaptive_semaphore
+
+
+async def _update_semaphore_concurrency() -> None:
+    """Update the semaphore concurrency based on current GPU memory status."""
+    global _adaptive_semaphore
+    mem_manager = _get_gpu_memory_manager()
+
+    if USE_TENSORRT and not USE_SAHI:
+        new_concurrency = mem_manager.get_adaptive_concurrency()
+        current_concurrency = mem_manager.current_concurrency
+
+        if _adaptive_semaphore is not None and new_concurrency != current_concurrency:
+            old_semaphore = _adaptive_semaphore
+            _adaptive_semaphore = asyncio.Semaphore(new_concurrency)
+
+            waiting_count = old_semaphore._value - old_semaphore._waiters.__len__() if hasattr(old_semaphore, '_waiters') else 0
+            logger.info(
+                f"TensorRT mode: Updated semaphore concurrency to {new_concurrency} "
+                f"(was waiting: {max(0, -waiting_count)} requests)"
+            )
 
 
 def convert_to_image(data: bytes) -> np.ndarray:
@@ -33,7 +83,7 @@ def convert_to_image(data: bytes) -> np.ndarray:
 async def get_prediction_result(img: np.ndarray, model: Any) -> Any:
     """
     Generate prediction results using TensorRT, SAHI, or standard YOLO
-    inference.
+    inference with GPU memory monitoring and automatic fallback.
 
     Args:
         img: Input image as numpy array in BGR format.
@@ -53,8 +103,28 @@ async def get_prediction_result(img: np.ndarray, model: Any) -> Any:
         This function is designed to be wrapped with asyncio.to_thread for
         non-blocking execution in async contexts.
     """
-    # SAHI sliced inference path for better small object detection
+    mem_manager = _get_gpu_memory_manager()
+
+    if USE_TENSORRT and not USE_SAHI:
+        await _update_semaphore_concurrency()
+        logger.debug(
+            f"TensorRT mode: Current concurrency = {mem_manager.current_concurrency}"
+        )
+        device = 'cuda'
+    else:
+        device = mem_manager.get_torch_device()
+        if device == 'cpu':
+            logger.info("Using CPU inference due to GPU memory constraints")
+
     if USE_SAHI:
+        from sahi.predict import get_sliced_prediction
+        if hasattr(model, 'device') and device != model.device:
+            original_device = model.device
+            try:
+                model.device = device
+                logger.info(f"SAHI model device switched from {original_device} to {device}")
+            except Exception as e:
+                logger.warning(f"Failed to switch SAHI model device: {e}")
         return get_sliced_prediction(
             img,
             model,
@@ -63,10 +133,8 @@ async def get_prediction_result(img: np.ndarray, model: Any) -> Any:
             overlap_height_ratio=0.3,
             overlap_width_ratio=0.3,
         )
-    else:  # Ultralytics (TensorRT or standard) inference path
-        # Ultralytics returns list[Results], we only need the first result
-        # for single image
-        return model.predict(source=img, verbose=False)[0]
+    else:
+        return model.predict(source=img, verbose=False, device=device)[0]
 
 
 def compile_detection_data(result: Any) -> list[list[float | int]]:
@@ -139,7 +207,6 @@ async def process_labels(
     return datas
 
 
-# Global semaphore for controlling concurrency in inference
 INFERENCE_SEMAPHORE: asyncio.Semaphore = asyncio.Semaphore(4)
 
 
@@ -149,14 +216,16 @@ async def run_detection_from_bytes(
     semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[list[list[float | int]], dict[str, float]]:
     """
-    Run detection on image bytes with concurrency control.
+    Run detection on image bytes with concurrency control and GPU memory
+    monitoring.
 
     Args:
         img_bytes: The raw image bytes.
         model_instance: The loaded model instance.
         semaphore:
             The concurrency limit (optional).
-            If not provided, use INFERENCE_SEMAPHORE.
+            If not provided, use adaptive semaphore for TensorRT mode
+            or INFERENCE_SEMAPHORE for other modes.
 
         Returns:
                 A tuple containing:
@@ -165,14 +234,36 @@ async def run_detection_from_bytes(
                 - A dictionary with timing information for 'inference'
                     and 'post' processing.
     """
+    mem_manager = _get_gpu_memory_manager()
     img = convert_to_image(img_bytes)
 
-    # Concurrency limit: use HTTP's limit by default, WS can pass its own
-    sem = semaphore or INFERENCE_SEMAPHORE
+    if USE_TENSORRT and not USE_SAHI:
+        sem = semaphore or _get_adaptive_semaphore()
+    else:
+        sem = semaphore or INFERENCE_SEMAPHORE
 
     inference_start = time.time()
     async with sem:
-        result = await get_prediction_result(img, model_instance)
+        try:
+            result = await get_prediction_result(img, model_instance)
+        except RuntimeError as e:
+            error_str = str(e).lower()
+            if "cuda out of memory" in error_str or "out of memory" in error_str:
+                logger.warning(
+                    f"CUDA OOM during inference: {e}. "
+                    f"Attempting recovery..."
+                )
+                mem_manager._try_clear_cuda_cache()
+
+                if USE_TENSORRT and not USE_SAHI:
+                    await _update_semaphore_concurrency()
+                    logger.info(
+                        f"TensorRT mode: Reduced concurrency to {mem_manager.current_concurrency}"
+                    )
+
+                result = await get_prediction_result(img, model_instance)
+            else:
+                raise
     inference_time = time.time() - inference_start
 
     post_start = time.time()
@@ -180,7 +271,20 @@ async def run_detection_from_bytes(
     datas = await process_labels(datas)
     post_time = time.time() - post_start
 
-    return datas, {'inference': inference_time, 'post': post_time}
+    timing_info: dict[str, float] = {
+        'inference': inference_time,
+        'post': post_time,
+    }
+
+    if USE_TENSORRT and not USE_SAHI:
+        timing_info['device'] = 'cuda'
+        timing_info['concurrency'] = mem_manager.current_concurrency
+    elif mem_manager.current_device == InferenceDevice.CPU:
+        timing_info['device'] = 'cpu'
+    else:
+        timing_info['device'] = 'cuda'
+
+    return datas, timing_info
 
 
 def get_category_indices(
