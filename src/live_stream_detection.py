@@ -13,15 +13,23 @@ from typing import TypedDict
 import cv2
 import numpy as np
 from dotenv import load_dotenv
-from sahi import AutoDetectionModel
-from sahi.predict import get_sliced_prediction
 from ultralytics import YOLO
 
+from src.gpu_memory_manager import GPUMemoryManager
+from src.gpu_memory_manager import InferenceDevice
 from src.net.net_client import NetClient
 from src.utils import TokenManager
 
-# Load environment variables for configuration
 load_dotenv()
+
+_gpu_memory_manager: GPUMemoryManager | None = None
+
+
+def _get_gpu_memory_manager() -> GPUMemoryManager:
+    global _gpu_memory_manager
+    if _gpu_memory_manager is None:
+        _gpu_memory_manager = GPUMemoryManager()
+    return _gpu_memory_manager
 
 
 class SharedToken(TypedDict, total=False):
@@ -92,26 +100,25 @@ class LiveStreamDetector:
 
         # Models (local inference path)
         if not detect_with_server:
-            # Uncomment for local inference using .engine files
-            # (quantised from .pt)
-            # if self.use_ultralytics:
-            #     self.ultralytics_model = YOLO(
-            #         f"models/int8_engine/best_{self.model_key}.engine",
-            #     )
+            self._gpu_manager = _get_gpu_memory_manager()
+            device = self._gpu_manager.get_torch_device()
 
             if self.use_ultralytics:
                 self.ultralytics_model = YOLO(
                     f"models/pt/best_{self.model_key}.pt",
                 )
+                self._logger.info(f"Loaded Ultralytics model on device: {device}")
             else:
+                from sahi import AutoDetectionModel
                 self.model = AutoDetectionModel.from_pretrained(
                     'yolo26',
                     model_path=str(
                         Path('models/pt') /
                         f"best_{self.model_key}.pt",
                     ),
-                    device='cuda:0',
+                    device=device,
                 )
+                self._logger.info(f"Loaded SAHI model on device: {device}")
 
         # Networking via shared NetClient
         self.net = NetClient(
@@ -338,7 +345,8 @@ class LiveStreamDetector:
         """Perform object detection using local YOLO models.
 
         This method runs inference locally using either Ultralytics YOLO or
-        SAHI AutoDetectionModel, depending on the configuration.
+        SAHI AutoDetectionModel, depending on the configuration. It also
+        monitors GPU memory and handles automatic fallback to CPU.
 
         Args:
             frame: Input image frame as numpy array for detection.
@@ -347,33 +355,76 @@ class LiveStreamDetector:
             List of detection results, where each detection is represented as
             [x1, y1, x2, y2, confidence, class_id].
         """
-        if self.use_ultralytics:
-            # Use Ultralytics YOLO for direct inference
-            result = self.ultralytics_model(frame)
-            boxes = result[0].boxes
-            return [
-                [
-                    *map(float, boxes.xyxy[i].tolist()),
-                    float(boxes.conf[i].item()),
-                    int(boxes.cls[i].item()),
-                ]
-                for i in range(len(boxes))
-            ]
-        else:
-            # Use SAHI for sliced inference on large images
-            result = get_sliced_prediction(
-                frame, self.model,
-                slice_height=376, slice_width=376,
-                overlap_height_ratio=0.3, overlap_width_ratio=0.3,
+        device = self._gpu_manager.get_inference_device(self.frame_count)
+        device_str = device.value
+        if device == InferenceDevice.CPU:
+            self._logger.info(
+                f"Frame {self.frame_count}: Using CPU inference due to "
+                f"GPU memory constraints"
             )
-            return [
-                [
-                    *map(int, obj.bbox.to_voc_bbox()),
-                    float(obj.score.value),
-                    int(obj.category.id),
+
+        def _run_inference_on_device(inference_device: str) -> list[list[float]]:
+            if self.use_ultralytics:
+                result = self.ultralytics_model(frame, device=inference_device)
+                boxes = result[0].boxes
+                return [
+                    [
+                        *map(float, boxes.xyxy[i].tolist()),
+                        float(boxes.conf[i].item()),
+                        int(boxes.cls[i].item()),
+                    ]
+                    for i in range(len(boxes))
                 ]
-                for obj in result.object_prediction_list
-            ]
+            else:
+                from sahi.predict import get_sliced_prediction
+                if hasattr(self.model, 'device') and inference_device != self.model.device:
+                    try:
+                        self.model.device = inference_device
+                        self._logger.info(
+                            f"Frame {self.frame_count}: SAHI model device "
+                            f"switched to {inference_device}"
+                        )
+                    except Exception as e:
+                        self._logger.warning(
+                            f"Frame {self.frame_count}: Failed to switch "
+                            f"SAHI model device: {e}"
+                        )
+                result = get_sliced_prediction(
+                    frame, self.model,
+                    slice_height=376, slice_width=376,
+                    overlap_height_ratio=0.3, overlap_width_ratio=0.3,
+                )
+                return [
+                    [
+                        *map(int, obj.bbox.to_voc_bbox()),
+                        float(obj.score.value),
+                        int(obj.category.id),
+                    ]
+                    for obj in result.object_prediction_list
+                ]
+
+        def _run_inference() -> list[list[float]]:
+            return _run_inference_on_device(device_str)
+
+        def _cpu_fallback() -> list[list[float]]:
+            self._logger.info(
+                f"Frame {self.frame_count}: Executing CPU fallback inference"
+            )
+            return _run_inference_on_device('cpu')
+
+        try:
+            return self._gpu_manager.try_gpu_operation(
+                _run_inference, _cpu_fallback
+            )
+        except RuntimeError as e:
+            if "CUDA out of memory" in str(e) or "out of memory" in str(e).lower():
+                self._logger.warning(
+                    f"Frame {self.frame_count}: CUDA OOM during local inference: {e}. "
+                    f"Clearing cache and retrying..."
+                )
+                self._gpu_manager._try_clear_cuda_cache()
+                return _cpu_fallback()
+            raise
 
     async def generate_detections(
         self, frame: np.ndarray,

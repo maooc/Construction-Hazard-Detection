@@ -42,6 +42,32 @@ EXPLICIT_CUDA_CLEANUP: bool = (
     os.getenv('EXPLICIT_CUDA_CLEANUP', 'true').lower() == 'true'
 )
 
+# GPU Memory Management Configuration
+CUDA_MEMORY_LIMIT_MB: float | None = None
+_cuda_limit_mb_str = os.getenv('CUDA_MEMORY_LIMIT_MB', '')
+if _cuda_limit_mb_str:
+    try:
+        CUDA_MEMORY_LIMIT_MB = float(_cuda_limit_mb_str)
+    except ValueError:
+        pass
+
+CUDA_MEMORY_LIMIT_RATIO: float | None = None
+_cuda_limit_ratio_str = os.getenv('CUDA_MEMORY_LIMIT_RATIO', '')
+if _cuda_limit_ratio_str:
+    try:
+        CUDA_MEMORY_LIMIT_RATIO = float(_cuda_limit_ratio_str)
+    except ValueError:
+        pass
+
+CUDA_FORCE_CPU: bool = os.getenv('CUDA_FORCE_CPU', 'false').lower() == 'true'
+CUDA_MEMORY_CHECK_INTERVAL: int = int(
+    os.getenv('CUDA_MEMORY_CHECK_INTERVAL', '10')
+)
+
+CUDA_MAX_CONCURRENCY: int = int(os.getenv('CUDA_MAX_CONCURRENCY', '4'))
+CUDA_MIN_CONCURRENCY: int = int(os.getenv('CUDA_MIN_CONCURRENCY', '1'))
+CUDA_CONCURRENCY_STEP: int = int(os.getenv('CUDA_CONCURRENCY_STEP', '1'))
+
 # Configuration validation: SAHI mode enforces .pt file usage and is
 # incompatible with TensorRT
 if USE_SAHI and USE_TENSORRT:
@@ -63,6 +89,12 @@ _CONFIG_INFO: str = f"""
     'Standard YOLO'
 }
    • Model variants: {', '.join(MODEL_VARIANTS)}
+   • GPU Memory Limit (MB): {CUDA_MEMORY_LIMIT_MB or 'not set'}
+   • GPU Memory Limit (Ratio): {CUDA_MEMORY_LIMIT_RATIO or 'not set'}
+   • Force CPU: {CUDA_FORCE_CPU}
+   • Max Concurrency: {CUDA_MAX_CONCURRENCY}
+   • Min Concurrency: {CUDA_MIN_CONCURRENCY}
+   • Concurrency Step: {CUDA_CONCURRENCY_STEP}
 """
 
 print(_CONFIG_INFO)
@@ -113,3 +145,66 @@ def should_cleanup_cuda_cache() -> bool:
         bool: True if CUDA cache cleanup is enabled, False otherwise.
     """
     return EXPLICIT_CUDA_CLEANUP
+
+
+def get_cuda_memory_limit_mb() -> float | None:
+    """Get the CUDA memory limit in megabytes.
+
+    Returns:
+        float | None: The memory limit in MB, or None if not set.
+    """
+    return CUDA_MEMORY_LIMIT_MB
+
+
+def get_cuda_memory_limit_ratio() -> float | None:
+    """Get the CUDA memory limit as a ratio of total GPU memory.
+
+    Returns:
+        float | None: The memory limit ratio (0.0-1.0), or None if not set.
+    """
+    return CUDA_MEMORY_LIMIT_RATIO
+
+
+def is_cuda_force_cpu() -> bool:
+    """Check if CPU inference is forced.
+
+    Returns:
+        bool: True if CPU inference is forced, False otherwise.
+    """
+    return CUDA_FORCE_CPU
+
+
+def get_cuda_memory_check_interval() -> int:
+    """Get the interval between memory checks in frames.
+
+    Returns:
+        int: The check interval in frames.
+    """
+    return CUDA_MEMORY_CHECK_INTERVAL
+
+
+def get_cuda_max_concurrency() -> int:
+    """Get the maximum concurrency for inference.
+
+    Returns:
+        int: The maximum concurrency level.
+    """
+    return CUDA_MAX_CONCURRENCY
+
+
+def get_cuda_min_concurrency() -> int:
+    """Get the minimum concurrency for inference.
+
+    Returns:
+        int: The minimum concurrency level.
+    """
+    return CUDA_MIN_CONCURRENCY
+
+
+def get_cuda_concurrency_step() -> int:
+    """Get the step size for concurrency adjustment.
+
+    Returns:
+        int: The concurrency step size.
+    """
+    return CUDA_CONCURRENCY_STEP
