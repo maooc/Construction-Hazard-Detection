@@ -12,6 +12,7 @@ from typing import TypedDict
 
 import cv2
 import numpy as np
+import torch
 from dotenv import load_dotenv
 from sahi import AutoDetectionModel
 from sahi.predict import get_sliced_prediction
@@ -51,6 +52,7 @@ class LiveStreamDetector:
         use_jpeg_ws: bool = True,
         remote_tracker: str = 'centroid',
         remote_cost_threshold: float = 0.7,
+        use_torch_infer_opt: bool = True,
     ) -> None:
         """Initialise the LiveStreamDetector with specified configuration.
 
@@ -69,6 +71,9 @@ class LiveStreamDetector:
             use_jpeg_ws: JPEG (True) or PNG (False) for WS transmission.
             remote_tracker: 'centroid' or 'hungarian' for remote tracking.
             remote_cost_threshold: Cost cutoff (0-1) for Hungarian match.
+            use_torch_infer_opt: Enable PyTorch inference optimizations
+                (inference_mode + autocast) for local inference when True.
+                Defaults to True for better performance.
         """
         # Resolve API URL
         if api_url is None:
@@ -80,6 +85,10 @@ class LiveStreamDetector:
         self.output_folder = output_folder
         self.detect_with_server = detect_with_server
         self.use_ultralytics = use_ultralytics
+        self.use_torch_infer_opt = use_torch_infer_opt
+
+        # Initialise logger first (before any logging operations)
+        self._logger = logging.getLogger(__name__)
 
         # Tokens
         self.shared_token: SharedToken = shared_token or SharedToken(
@@ -92,6 +101,21 @@ class LiveStreamDetector:
 
         # Models (local inference path)
         if not detect_with_server:
+            # Log PyTorch inference optimization status
+            cuda_available = torch.cuda.is_available()
+            if self.use_torch_infer_opt:
+                self._logger.info(
+                    "PyTorch inference optimization enabled (inference_mode). "
+                    "CUDA %s available, autocast %s be used.",
+                    "is" if cuda_available else "is NOT",
+                    "will" if cuda_available else "will NOT",
+                )
+            else:
+                self._logger.info(
+                    "PyTorch inference optimization disabled; "
+                    "running in default mode.",
+                )
+
             # Uncomment for local inference using .engine files
             # (quantised from .pt)
             # if self.use_ultralytics:
@@ -122,7 +146,6 @@ class LiveStreamDetector:
             ws_recv_timeout=15.0,
             ws_connect_attempts=3,
         )
-        self._logger = logging.getLogger(__name__)
 
         # Tracking state stores
         self.remote_tracks: dict[int, dict] = {}
@@ -334,11 +357,57 @@ class LiveStreamDetector:
                 )
         return False
 
+    def _get_inference_context(self):
+        """Get the appropriate context manager for inference based on optimization settings.
+
+        This helper method returns a context manager that wraps inference calls with
+        appropriate PyTorch optimizations (inference_mode and optionally autocast).
+        It ensures consistent optimization behavior across all local inference paths.
+
+        Returns:
+            A context manager (can be torch.inference_mode(), a nested context,
+            or a null context) to wrap inference calls.
+        """
+        from contextlib import nullcontext
+
+        if self.use_torch_infer_opt:
+            if torch.cuda.is_available():
+                # Use both inference_mode and autocast when CUDA is available
+                from contextlib import ExitStack
+                stack = ExitStack()
+                stack.enter_context(torch.inference_mode())
+                stack.enter_context(torch.cuda.amp.autocast())
+                return stack
+            else:
+                # Use inference_mode only when CUDA is not available
+                return torch.inference_mode()
+        else:
+            # No optimization applied
+            return nullcontext()
+
     async def _detect_local(self, frame: np.ndarray) -> list[list[float]]:
         """Perform object detection using local YOLO models.
 
         This method runs inference locally using either Ultralytics YOLO or
-        SAHI AutoDetectionModel, depending on the configuration.
+        SAHI AutoDetectionModel, depending on the configuration. PyTorch
+        inference optimizations (inference_mode + autocast) can be enabled
+        via the use_torch_infer_opt parameter for improved performance.
+
+        Args:
+            frame: Input image frame as numpy array for detection.
+
+        Returns:
+            List of detection results, where each detection is represented as
+            [x1, y1, x2, y2, confidence, class_id].
+        """
+        with self._get_inference_context():
+            return self._run_local_inference(frame)
+
+    def _run_local_inference(self, frame: np.ndarray) -> list[list[float]]:
+        """Run the actual local inference without optimization wrappers.
+
+        This helper method contains the core inference logic and is called
+        by _detect_local with or without PyTorch optimizations.
 
         Args:
             frame: Input image frame as numpy array for detection.
@@ -399,9 +468,11 @@ class LiveStreamDetector:
             tracked = self._track_remote(datas)
         else:
             # Batch process detection results to improve efficiency
-            results = self.ultralytics_model.track(
-                frame, persist=True, verbose=False,
-            )
+            # Use inference optimization context for local tracking
+            with self._get_inference_context():
+                results = self.ultralytics_model.track(
+                    frame, persist=True, verbose=False,
+                )
             boxes = results[0].boxes
 
             if len(boxes) == 0:
