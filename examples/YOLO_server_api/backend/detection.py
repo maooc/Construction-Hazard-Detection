@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import time
 from typing import Any
 from typing import Callable
@@ -11,6 +12,19 @@ import numpy as np
 from sahi.predict import get_sliced_prediction
 
 from examples.YOLO_server_api.backend.config import USE_SAHI
+from examples.YOLO_server_api.backend.config import USE_TENSORRT
+from examples.YOLO_server_api.backend.config import ENABLE_GPU_MEMORY_ADAPTIVE
+from examples.YOLO_server_api.backend.config import CUDA_MEMORY_LIMIT_MB
+from examples.YOLO_server_api.backend.config import CUDA_MEMORY_LIMIT_RATIO
+from examples.YOLO_server_api.backend.config import GPU_DEVICE_ID
+from examples.YOLO_server_api.backend.config import MAX_BATCH_SIZE
+from examples.YOLO_server_api.backend.config import MAX_CONCURRENCY
+from src.gpu_memory_manager import get_gpu_memory_manager
+from src.gpu_memory_manager import should_use_cpu
+from src.gpu_memory_manager import get_inference_parameters
+from src.gpu_memory_manager import get_current_batch_size
+from src.gpu_memory_manager import get_current_concurrency
+from src.gpu_memory_manager import is_degraded
 
 
 def convert_to_image(data: bytes) -> np.ndarray:
@@ -30,10 +44,58 @@ def convert_to_image(data: bytes) -> np.ndarray:
     return cv2.imdecode(npimg, cv2.IMREAD_COLOR)
 
 
+# 初始化日志记录器
+_logger = logging.getLogger(__name__)
+
+# 初始化 GPU 显存管理器
+_gpu_manager = get_gpu_memory_manager(
+    memory_limit_mb=CUDA_MEMORY_LIMIT_MB,
+    memory_limit_ratio=CUDA_MEMORY_LIMIT_RATIO,
+    device_id=GPU_DEVICE_ID,
+    logger=_logger,
+) if ENABLE_GPU_MEMORY_ADAPTIVE else None
+
+# 配置 GPU 管理器的 batch 和并发限制
+if _gpu_manager is not None:
+    _gpu_manager.max_batch_size = MAX_BATCH_SIZE
+    _gpu_manager.max_concurrency = MAX_CONCURRENCY
+
+
+def _get_inference_semaphore() -> asyncio.Semaphore:
+    """
+    根据当前显存状态获取合适的并发信号量。
+    
+    Returns:
+        配置了适当并发数的信号量
+    """
+    if _gpu_manager is not None and ENABLE_GPU_MEMORY_ADAPTIVE:
+        current_concurrency = get_current_concurrency()
+        return asyncio.Semaphore(current_concurrency)
+    return asyncio.Semaphore(MAX_CONCURRENCY)
+
+
+# 全局并发信号量
+INFERENCE_SEMAPHORE = _get_inference_semaphore()
+
+
+async def _update_semaphore_if_needed() -> None:
+    """
+    根据显存状态动态更新信号量的并发数。
+    """
+    global INFERENCE_SEMAPHORE
+    if _gpu_manager is not None and ENABLE_GPU_MEMORY_ADAPTIVE:
+        current_concurrency = get_current_concurrency()
+        if INFERENCE_SEMAPHORE._value != current_concurrency:
+            _logger.debug(
+                f"更新推理并发数: {INFERENCE_SEMAPHORE._value} -> {current_concurrency}"
+            )
+            INFERENCE_SEMAPHORE = asyncio.Semaphore(current_concurrency)
+
+
 async def get_prediction_result(img: np.ndarray, model: Any) -> Any:
     """
     Generate prediction results using TensorRT, SAHI, or standard YOLO
-    inference.
+    inference with GPU memory adaptive switching.
 
     Args:
         img: Input image as numpy array in BGR format.
@@ -53,20 +115,86 @@ async def get_prediction_result(img: np.ndarray, model: Any) -> Any:
         This function is designed to be wrapped with asyncio.to_thread for
         non-blocking execution in async contexts.
     """
-    # SAHI sliced inference path for better small object detection
-    if USE_SAHI:
-        return get_sliced_prediction(
-            img,
-            model,
-            slice_height=370,
-            slice_width=370,
-            overlap_height_ratio=0.3,
-            overlap_width_ratio=0.3,
+    # 获取推理参数（考虑显存状态和推理后端类型）
+    inference_params = {}
+    use_cpu_inference = False
+    original_device = None
+    device_override = None
+    
+    if _gpu_manager is not None and ENABLE_GPU_MEMORY_ADAPTIVE:
+        # 获取针对当前后端的推理参数
+        inference_params = get_inference_parameters(
+            use_tensorrt=USE_TENSORRT,
+            use_sahi=USE_SAHI
         )
-    else:  # Ultralytics (TensorRT or standard) inference path
-        # Ultralytics returns list[Results], we only need the first result
-        # for single image
-        return model.predict(source=img, verbose=False)[0]
+        
+        device_override = inference_params.get('device')
+        is_degraded = inference_params.get('is_degraded', False)
+        degradation_reason = inference_params.get('degradation_reason')
+        
+        if is_degraded and degradation_reason:
+            if degradation_reason == 'memory_exceeded_tensorrt_fallback':
+                _logger.warning(
+                    f"[TensorRT 降级] 显存不足，使用限制配置: "
+                    f"batch={inference_params.get('batch_size')}, "
+                    f"concurrency={inference_params.get('concurrency')}"
+                )
+            elif degradation_reason == 'memory_exceeded_cpu_fallback':
+                use_cpu_inference = True
+                _logger.info("GPU 显存不足，临时切换到 CPU 推理")
+                # 保存原始设备并将模型移到 CPU
+                if hasattr(model, 'device'):
+                    original_device = model.device
+                    model.to('cpu')
+    
+    try:
+        # SAHI sliced inference path for better small object detection
+        if USE_SAHI:
+            # SAHI 特殊处理：调整 slice 大小以适应显存限制
+            slice_height, slice_width = _get_sahi_slice_size()
+            return get_sliced_prediction(
+                img,
+                model,
+                slice_height=slice_height,
+                slice_width=slice_width,
+                overlap_height_ratio=0.3,
+                overlap_width_ratio=0.3,
+            )
+        else:  # Ultralytics (TensorRT or standard) inference path
+            # Ultralytics returns list[Results], we only need the first result
+            # for single image
+            return model.predict(source=img, verbose=False)[0]
+    finally:
+        # 如果模型被移到 CPU，尝试移回 GPU
+        if use_cpu_inference and original_device is not None:
+            try:
+                model.to(original_device)
+                _logger.debug(f"模型已移回原始设备: {original_device}")
+            except Exception as e:
+                _logger.warning(f"将模型移回原始设备失败: {e}")
+
+
+def _get_sahi_slice_size() -> tuple[int, int]:
+    """
+    根据显存状态获取合适的 SAHI 切片大小。
+    
+    Returns:
+        (slice_height, slice_width)
+    """
+    if _gpu_manager is None or not ENABLE_GPU_MEMORY_ADAPTIVE:
+        return (370, 370)
+    
+    # 根据降级级别调整切片大小
+    degradation_level = _gpu_manager.degradation_level
+    if degradation_level >= 2:
+        # 严重降级：使用更小的切片
+        return (256, 256)
+    elif degradation_level >= 1:
+        # 轻度降级：使用中等切片
+        return (320, 320)
+    else:
+        # 正常：使用默认切片
+        return (370, 370)
 
 
 def compile_detection_data(result: Any) -> list[list[float | int]]:

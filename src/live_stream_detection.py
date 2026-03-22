@@ -19,6 +19,12 @@ from ultralytics import YOLO
 
 from src.net.net_client import NetClient
 from src.utils import TokenManager
+from src.gpu_memory_manager import get_gpu_memory_manager
+from src.gpu_memory_manager import should_use_cpu
+from src.gpu_memory_manager import get_optimal_device
+from src.gpu_memory_manager import get_inference_parameters
+from src.gpu_memory_manager import get_current_batch_size
+from src.gpu_memory_manager import is_degraded
 
 # Load environment variables for configuration
 load_dotenv()
@@ -90,8 +96,35 @@ class LiveStreamDetector:
             shared_token=cast('dict[str, str | bool]', self.shared_token),
         )
 
+        # Initialize logger first for GPU memory manager
+        self._logger = logging.getLogger(__name__)
+
         # Models (local inference path)
         if not detect_with_server:
+            # 初始化 GPU 显存管理器
+            self._gpu_manager = get_gpu_memory_manager(logger=self._logger)
+            
+            # 设置合理的 batch 和并发默认值
+            self._gpu_manager.max_batch_size = 4
+            self._gpu_manager.max_concurrency = 2
+            
+            # 获取推理参数
+            inference_params = get_inference_parameters(
+                use_tensorrt=False,
+                use_sahi=not use_ultralytics
+            )
+            
+            device = inference_params.get('device', 'cpu')
+            batch_size = inference_params.get('batch_size', 1)
+            
+            if inference_params.get('is_degraded', False):
+                self._logger.warning(
+                    f"显存受限，初始化使用降级配置: "
+                    f"设备={device}, batch={batch_size}"
+                )
+            else:
+                self._logger.info(f"初始化模型使用设备: {device}")
+            
             # Uncomment for local inference using .engine files
             # (quantised from .pt)
             # if self.use_ultralytics:
@@ -103,6 +136,8 @@ class LiveStreamDetector:
                 self.ultralytics_model = YOLO(
                     f"models/pt/best_{self.model_key}.pt",
                 )
+                # 将模型移到最优设备
+                self.ultralytics_model.to(device)
             else:
                 self.model = AutoDetectionModel.from_pretrained(
                     'yolo26',
@@ -110,7 +145,7 @@ class LiveStreamDetector:
                         Path('models/pt') /
                         f"best_{self.model_key}.pt",
                     ),
-                    device='cuda:0',
+                    device=device,
                 )
 
         # Networking via shared NetClient
@@ -122,7 +157,6 @@ class LiveStreamDetector:
             ws_recv_timeout=15.0,
             ws_connect_attempts=3,
         )
-        self._logger = logging.getLogger(__name__)
 
         # Tracking state stores
         self.remote_tracks: dict[int, dict] = {}
@@ -334,11 +368,34 @@ class LiveStreamDetector:
                 )
         return False
 
+    def _get_dynamic_slice_size(self) -> tuple[int, int]:
+        """
+        根据显存状态动态获取 SAHI 切片大小。
+        
+        Returns:
+            (slice_height, slice_width)
+        """
+        if not hasattr(self, '_gpu_manager'):
+            return (376, 376)
+        
+        degradation_level = self._gpu_manager.degradation_level
+        if degradation_level >= 3:
+            # 严重降级：使用最小切片
+            return (256, 256)
+        elif degradation_level >= 2:
+            return (320, 320)
+        elif degradation_level >= 1:
+            return (352, 352)
+        else:
+            return (376, 376)
+    
     async def _detect_local(self, frame: np.ndarray) -> list[list[float]]:
-        """Perform object detection using local YOLO models.
+        """Perform object detection using local YOLO models with GPU memory
+        adaptive switching.
 
         This method runs inference locally using either Ultralytics YOLO or
-        SAHI AutoDetectionModel, depending on the configuration.
+        SAHI AutoDetectionModel, depending on the configuration and GPU
+        memory status.
 
         Args:
             frame: Input image frame as numpy array for detection.
@@ -347,33 +404,79 @@ class LiveStreamDetector:
             List of detection results, where each detection is represented as
             [x1, y1, x2, y2, confidence, class_id].
         """
-        if self.use_ultralytics:
-            # Use Ultralytics YOLO for direct inference
-            result = self.ultralytics_model(frame)
-            boxes = result[0].boxes
-            return [
-                [
-                    *map(float, boxes.xyxy[i].tolist()),
-                    float(boxes.conf[i].item()),
-                    int(boxes.cls[i].item()),
-                ]
-                for i in range(len(boxes))
-            ]
-        else:
-            # Use SAHI for sliced inference on large images
-            result = get_sliced_prediction(
-                frame, self.model,
-                slice_height=376, slice_width=376,
-                overlap_height_ratio=0.3, overlap_width_ratio=0.3,
+        # 检查 GPU 显存使用情况，决定推理参数
+        use_cpu_for_inference = False
+        original_device = None
+        inference_params = {}
+        
+        if not self.detect_with_server and hasattr(self, '_gpu_manager'):
+            # 获取当前推理参数
+            inference_params = get_inference_parameters(
+                use_tensorrt=False,  # 本地推理默认不使用 TensorRT
+                use_sahi=not self.use_ultralytics
             )
-            return [
-                [
-                    *map(int, obj.bbox.to_voc_bbox()),
-                    float(obj.score.value),
-                    int(obj.category.id),
+            
+            is_degraded = inference_params.get('is_degraded', False)
+            degradation_reason = inference_params.get('degradation_reason')
+            
+            if is_degraded and degradation_reason == 'memory_exceeded_cpu_fallback':
+                use_cpu_for_inference = True
+                self._logger.info("GPU 显存不足，临时切换到 CPU 推理")
+                
+                # 将模型临时移到 CPU
+                if self.use_ultralytics and hasattr(self.ultralytics_model, 'device'):
+                    original_device = self.ultralytics_model.device
+                    self.ultralytics_model.to('cpu')
+                elif not self.use_ultralytics and hasattr(self.model, 'device'):
+                    original_device = self.model.device
+                    # SAHI 模型使用动态切片大小
+        
+        try:
+            if self.use_ultralytics:
+                # Use Ultralytics YOLO for direct inference
+                result = self.ultralytics_model(frame)
+                boxes = result[0].boxes
+                return [
+                    [
+                        *map(float, boxes.xyxy[i].tolist()),
+                        float(boxes.conf[i].item()),
+                        int(boxes.cls[i].item()),
+                    ]
+                    for i in range(len(boxes))
                 ]
-                for obj in result.object_prediction_list
-            ]
+            else:
+                # Use SAHI for sliced inference on large images with dynamic slice size
+                slice_height, slice_width = self._get_dynamic_slice_size()
+                
+                if is_degraded() and slice_height < 376:
+                    self._logger.debug(
+                        f"显存受限，使用动态切片大小: {slice_height}x{slice_width}"
+                    )
+                
+                result = get_sliced_prediction(
+                    frame, self.model,
+                    slice_height=slice_height,
+                    slice_width=slice_width,
+                    overlap_height_ratio=0.3,
+                    overlap_width_ratio=0.3,
+                )
+                return [
+                    [
+                        *map(int, obj.bbox.to_voc_bbox()),
+                        float(obj.score.value),
+                        int(obj.category.id),
+                    ]
+                    for obj in result.object_prediction_list
+                ]
+        finally:
+            # 如果模型被移到 CPU，尝试移回 GPU
+            if use_cpu_for_inference and original_device is not None:
+                try:
+                    if self.use_ultralytics:
+                        self.ultralytics_model.to(original_device)
+                    self._logger.debug(f"模型已移回原始设备: {original_device}")
+                except Exception as e:
+                    self._logger.warning(f"将模型移回原始设备失败: {e}")
 
     async def generate_detections(
         self, frame: np.ndarray,
