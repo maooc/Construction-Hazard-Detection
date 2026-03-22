@@ -12,6 +12,7 @@ from typing import TypedDict
 
 import cv2
 import numpy as np
+import torch
 from dotenv import load_dotenv
 from sahi import AutoDetectionModel
 from sahi.predict import get_sliced_prediction
@@ -51,6 +52,7 @@ class LiveStreamDetector:
         use_jpeg_ws: bool = True,
         remote_tracker: str = 'centroid',
         remote_cost_threshold: float = 0.7,
+        use_torch_infer_opt: bool = True,
     ) -> None:
         """Initialise the LiveStreamDetector with specified configuration.
 
@@ -69,6 +71,10 @@ class LiveStreamDetector:
             use_jpeg_ws: JPEG (True) or PNG (False) for WS transmission.
             remote_tracker: 'centroid' or 'hungarian' for remote tracking.
             remote_cost_threshold: Cost cutoff (0-1) for Hungarian match.
+            use_torch_infer_opt: Enable PyTorch inference optimizations
+                (torch.inference_mode + autocast for CUDA). Default True.
+                When enabled, reduces memory usage and may improve speed.
+                Set to False to use original inference path without optimizations.
         """
         # Resolve API URL
         if api_url is None:
@@ -80,6 +86,7 @@ class LiveStreamDetector:
         self.output_folder = output_folder
         self.detect_with_server = detect_with_server
         self.use_ultralytics = use_ultralytics
+        self.use_torch_infer_opt = use_torch_infer_opt
 
         # Tokens
         self.shared_token: SharedToken = shared_token or SharedToken(
@@ -340,6 +347,10 @@ class LiveStreamDetector:
         This method runs inference locally using either Ultralytics YOLO or
         SAHI AutoDetectionModel, depending on the configuration.
 
+        When use_torch_infer_opt is enabled (default), the inference is wrapped
+        with torch.inference_mode() for reduced memory overhead, and
+        torch.cuda.amp.autocast() for mixed-precision on CUDA devices.
+
         Args:
             frame: Input image frame as numpy array for detection.
 
@@ -347,8 +358,33 @@ class LiveStreamDetector:
             List of detection results, where each detection is represented as
             [x1, y1, x2, y2, confidence, class_id].
         """
+        if not self.use_torch_infer_opt:
+            return self._detect_local_impl(frame)
+
+        use_cuda = torch.cuda.is_available()
+        if use_cuda:
+            self._logger.debug(
+                'Running local inference with torch.inference_mode + autocast',
+            )
+            with torch.inference_mode(), torch.amp.autocast('cuda'):
+                return self._detect_local_impl(frame)
+        else:
+            self._logger.debug(
+                'Running local inference with torch.inference_mode (no CUDA)',
+            )
+            with torch.inference_mode():
+                return self._detect_local_impl(frame)
+
+    def _detect_local_impl(self, frame: np.ndarray) -> list[list[float]]:
+        """Internal implementation of local detection.
+
+        Args:
+            frame: Input image frame as numpy array for detection.
+
+        Returns:
+            List of detection results [x1, y1, x2, y2, confidence, class_id].
+        """
         if self.use_ultralytics:
-            # Use Ultralytics YOLO for direct inference
             result = self.ultralytics_model(frame)
             boxes = result[0].boxes
             return [
@@ -360,7 +396,6 @@ class LiveStreamDetector:
                 for i in range(len(boxes))
             ]
         else:
-            # Use SAHI for sliced inference on large images
             result = get_sliced_prediction(
                 frame, self.model,
                 slice_height=376, slice_width=376,
